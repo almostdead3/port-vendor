@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       vendor_url:
-        description: "Direct link to the vendor.img you want to port (ext4, raw or sparse)"
+        description: "Direct link to the vendor or firmware package you want to port"
         required: true
       poco_url:
-        description: "Direct link to a working beryllium vendor.img (same Android version)"
+        description: "Direct link to a Poco F1 vendor or firmware package (same Android version)"
         required: true
       extra:
         description: "Optional extra Poco files, space-separated (add only if boot logs require)"
@@ -26,7 +26,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y android-sdk-libsparse-utils e2fsprogs binutils
+          sudo apt-get install -y android-sdk-libsparse-utils e2fsprogs binutils brotli lz4 zstd xz-utils
 
       - name: Port vendor
         env:
@@ -40,12 +40,173 @@ jobs:
           : > "$REPORT"
           log() { echo "$*" | tee -a "$REPORT"; }
 
+          cat > work/extract.py <<'PY'
+          import bz2, io, lzma, os, shutil, subprocess, sys, tarfile, zipfile
+
+          def die(m):
+              sys.exit("::error::" + m)
+
+          def tool(cmd, src, dst):
+              with open(dst, "wb") as o:
+                  return subprocess.run(cmd + [src], stdout=o).returncode == 0
+
+          def varint(b, i):
+              n = s = 0
+              while True:
+                  c = b[i]; i += 1
+                  n |= (c & 127) << s; s += 7
+                  if c < 128:
+                      return n, i
+
+          def fields(b):  # minimal protobuf reader
+              i, out = 0, {}
+              while i < len(b):
+                  k, i = varint(b, i)
+                  w = k & 7
+                  if w == 0:
+                      v, i = varint(b, i)
+                  elif w == 2:
+                      n, i = varint(b, i); v = b[i:i+n]; i += n
+                  elif w in (1, 5):
+                      n = 8 if w == 1 else 4; v = b[i:i+n]; i += n
+                  else:
+                      die("cannot parse payload manifest")
+                  out.setdefault(k >> 3, []).append(v)
+              return out
+
+          def payload(src, dst):
+              with open(src, "rb") as f, open(dst, "wb") as o:
+                  h = f.read(24)
+                  mlen = int.from_bytes(h[12:20], "big"); slen = int.from_bytes(h[20:24], "big")
+                  m = fields(f.read(mlen))
+                  base = 24 + mlen + slen
+                  bs = m.get(3, [4096])[0]
+                  for part in map(fields, m.get(13, [])):
+                      if part[1][0] != b"vendor":
+                          continue
+                      for op in map(fields, part.get(8, [])):
+                          t = op[1][0]
+                          f.seek(base + op.get(2, [0])[0])
+                          d = f.read(op.get(3, [0])[0])
+                          if t == 1: d = bz2.decompress(d)
+                          elif t == 8: d = lzma.decompress(d)
+                          elif t == 14: d = subprocess.run(["zstd", "-d"], input=d, stdout=subprocess.PIPE, check=True).stdout
+                          elif t in (6, 7): d = None
+                          elif t != 0: die("incremental OTA: use a FULL OTA or factory package")
+                          pos = 0
+                          for e in map(fields, op.get(6, [])):
+                              start, num = e.get(1, [0])[0] * bs, e.get(2, [0])[0] * bs
+                              if d is not None:
+                                  o.seek(start); o.write(d[pos:pos+num]); pos += num
+                      info = fields(part[7][0]) if 7 in part else {}
+                      if 1 in info:
+                          o.truncate(info[1][0])
+                      return
+              die("payload.bin has no vendor partition")
+
+          def sdat(dat, tlist, dst):
+              lines = open(tlist).read().split("\n")
+              start = 4 if int(lines[0]) >= 2 else 2
+              end = 0
+              with open(dat, "rb") as f, open(dst, "wb") as o:
+                  for line in lines[start:]:
+                      if not line.strip():
+                          continue
+                      cmd, _, arg = line.partition(" ")
+                      if cmd not in ("new", "erase", "zero"):
+                          die("incremental vendor.new.dat: use a FULL ROM zip")
+                      r = [int(x) for x in arg.split(",")][1:]
+                      for a, b in zip(r[::2], r[1::2]):
+                          end = max(end, b)
+                          if cmd == "new":
+                              o.seek(a * 4096); o.write(f.read((b - a) * 4096))
+                  o.truncate(end * 4096)
+
+          def pick(names):
+              for want in ("vendor.img", "vendor.img.ext4", "vendor.img.ext4.lz4", "vendor.img.lz4",
+                           "payload.bin", "vendor.new.dat.br", "vendor.new.dat"):
+                  for n in names:
+                      if os.path.basename(n) == want:
+                          return n
+              for n in names:  # Pixel factory zip / Samsung AP tar nested inside
+                  b = os.path.basename(n)
+                  if (b.startswith("image-") and b.endswith(".zip")) or (b.startswith("AP_") and ".tar" in b):
+                      return n
+              if any(os.path.basename(n).startswith("super") for n in names):
+                  die("super.img (dynamic partitions) is not supported")
+              die("no vendor image found in this package")
+
+          def save(stream, path):
+              with open(path, "wb") as o:
+                  shutil.copyfileobj(stream, o, 1 << 20)
+
+          def convert(src, name, dst, work, depth=0):
+              if depth > 6:
+                  die("too many nested archives")
+              with open(src, "rb") as f:
+                  head = f.read(4096)
+              nxt = os.path.join(work, "step%d" % depth)
+              new = os.path.basename(name)
+              print("detect:", new)
+              if head[:4] == b"\x3a\xff\x26\xed":
+                  subprocess.run(["simg2img", src, nxt], check=True)
+              elif head[1080:1082] == b"\x53\xef":
+                  shutil.copy(src, dst); return
+              elif head[1024:1028] == b"\xe2\xe1\xf5\xe0":
+                  die("EROFS vendor is not supported (ext4 only)")
+              elif head[:4] == b"CrAU":
+                  payload(src, nxt); new = "vendor.img"
+              elif head[:4] == b"PK\x03\x04":
+                  with zipfile.ZipFile(src) as z:
+                      new = pick(z.namelist())
+                      with z.open(new) as s:
+                          save(s, nxt)
+                      if os.path.basename(new).startswith("vendor.new.dat"):
+                          tl = [n for n in z.namelist() if os.path.basename(n) == "vendor.transfer.list"]
+                          if not tl:
+                              die("vendor.transfer.list is missing")
+                          with z.open(tl[0]) as s:
+                              save(s, nxt + ".list")
+                          dat = nxt
+                          if new.endswith(".br"):
+                              dat = nxt + ".dat"
+                              if not tool(["brotli", "-dc"], nxt, dat):
+                                  die("brotli failed")
+                          sdat(dat, nxt + ".list", nxt + ".img")
+                          nxt += ".img"; new = "vendor.img"
+              elif head[257:262] == b"ustar":
+                  with tarfile.open(src) as t:
+                      members = {m.name: m for m in t.getmembers() if m.isfile()}
+                      new = pick(list(members))
+                      save(t.extractfile(members[new]), nxt)
+              elif head[:2] == b"\x1f\x8b" or head[:6] == b"\xfd7zXZ\x00":
+                  if not tool(["gzip" if head[:2] == b"\x1f\x8b" else "xz", "-dc"], src, nxt):
+                      die("decompression failed")
+                  new = new.rsplit(".", 1)[0]
+              elif head[:4] == b"\x28\xb5\x2f\xfd":
+                  tool(["zstd", "-dc"], src, nxt); new = new.rsplit(".", 1)[0]
+              elif head[:4] == b"\x04\x22\x4d\x18":
+                  tool(["lz4", "-dc"], src, nxt); new = new.rsplit(".", 1)[0]
+              elif head.lstrip().lower().startswith((b"<!doctype", b"<html")):
+                  die("link returned a web page, not a file: use a DIRECT download link")
+              elif "new.dat" in new:
+                  die("a lone new.dat(.br) also needs transfer.list: link the full ROM zip")
+              else:
+                  if not tool(["brotli", "-dc"], src, nxt):
+                      die("unknown file type")
+                  new = new.rsplit(".", 1)[0]
+              convert(nxt, new, dst, work, depth + 1)
+
+          src, name, dst, work = sys.argv[1:5]
+          os.makedirs(work, exist_ok=True)
+          convert(src, name, dst, work)
+          PY
           fetch() { # url, output
-            curl -fL --retry 3 -o "$2" "$1"
-            if [ "$(head -c 4 "$2" | od -An -tx1 | tr -d ' \n')" = "3aff26ed" ]; then
-              simg2img "$2" "$2.raw" && mv "$2.raw" "$2"
-            fi
-            dumpe2fs -h "$2" >/dev/null 2>&1 || { echo "::error::$2 is not an ext4 image"; exit 1; }
+            url=$(curl -fL --retry 3 -o work/download -w '%{url_effective}' "$1")
+            name=${url%%\?*}; name=${name##*/}
+            python3 -I work/extract.py work/download "${name:-file}" "$2" work/tmp
+            rm -rf work/download work/tmp
+            dumpe2fs -h "$2" >/dev/null 2>&1 || { echo "::error::no ext4 vendor image found"; exit 1; }
           }
           fetch "$VENDOR_URL" work/v.img
           fetch "$POCO_URL" work/p.img
@@ -75,7 +236,7 @@ jobs:
           fi
 
           # 1. Remove A/B and Titan M services, and the donor's keymaster/gatekeeper
-          sudo find mnt/v/bin mnt/v/etc/init \( -type f -o -type l \) 2>/dev/null |
+          { sudo find mnt/v/bin mnt/v/etc/init \( -type f -o -type l \) 2>/dev/null || true; } |
             { grep -Ei '(citadel|weaver|oemlock|authsecret|strongbox|boot@|bootctrl|boot-service|boot_control|keymaster|keymint|gatekeeper)' || true; } |
             while read -r f; do sudo rm -f "$f"; log "REMOVED  ${f#mnt/v/}"; done
 
