@@ -1,0 +1,158 @@
+# Save as .github/workflows/port-vendor.yml, then run it from the Actions tab.
+# Base = ANY SDM845 vendor. Only boot-critical Poco F1 (beryllium) files replace its own.
+# It does not flash anything and does not guarantee the result boots.
+name: Port SDM845 vendor to Poco F1
+
+on:
+  workflow_dispatch:
+    inputs:
+      vendor_url:
+        description: "Direct link to the vendor.img you want to port (ext4, raw or sparse)"
+        required: true
+      poco_url:
+        description: "Direct link to a working beryllium vendor.img (same Android version)"
+        required: true
+      extra:
+        description: "Optional extra Poco files, space-separated (add only if boot logs require)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  port:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y android-sdk-libsparse-utils e2fsprogs binutils
+
+      - name: Port vendor
+        env:
+          VENDOR_URL: ${{ inputs.vendor_url }}
+          POCO_URL: ${{ inputs.poco_url }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          set -euo pipefail
+          mkdir -p work out mnt/v mnt/p
+          export REPORT="$PWD/out/report.txt"
+          : > "$REPORT"
+          log() { echo "$*" | tee -a "$REPORT"; }
+
+          fetch() { # url, output
+            curl -fL --retry 3 -o "$2" "$1"
+            if [ "$(head -c 4 "$2" | od -An -tx1 | tr -d ' \n')" = "3aff26ed" ]; then
+              simg2img "$2" "$2.raw" && mv "$2.raw" "$2"
+            fi
+            dumpe2fs -h "$2" >/dev/null 2>&1 || { echo "::error::$2 is not an ext4 image"; exit 1; }
+          }
+          fetch "$VENDOR_URL" work/v.img
+          fetch "$POCO_URL" work/p.img
+
+          # The result must be exactly the size of the Poco vendor image
+          size=$(stat -c %s work/p.img)
+          blocks=$(dumpe2fs -h work/p.img 2>/dev/null | awk '/^Block count:/{print $3}')
+
+          # Enlarge while editing; also undo shared_blocks so it can be written
+          truncate -s $(( $(stat -c %s work/v.img) + size )) work/v.img
+          resize2fs work/v.img
+          if dumpe2fs -h work/v.img 2>/dev/null | grep -q shared_blocks; then
+            e2fsck -fy -E unshare_blocks work/v.img || [ $? -le 1 ]
+          fi
+
+          cleanup() { sudo umount mnt/v mnt/p 2>/dev/null || true; }
+          trap cleanup EXIT
+          sudo mount -o loop,rw work/v.img mnt/v
+          sudo mount -o loop,ro work/p.img mnt/p
+
+          prop() { sudo grep -h "^$2=" "$1/build.prop" 2>/dev/null | head -n1 | cut -d= -f2; }
+          a=$(prop mnt/v ro.vendor.build.version.sdk)
+          b=$(prop mnt/p ro.vendor.build.version.sdk)
+          log "Vendor SDK: ported=${a:-unknown} poco=${b:-unknown}"
+          if [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]; then
+            echo "::error::Different Android versions"; exit 1
+          fi
+
+          # 1. Remove A/B and Titan M services, and the donor's keymaster/gatekeeper
+          sudo find mnt/v/bin mnt/v/etc/init \( -type f -o -type l \) 2>/dev/null |
+            { grep -Ei '(citadel|weaver|oemlock|authsecret|strongbox|boot@|bootctrl|boot-service|boot_control|keymaster|keymint|gatekeeper)' || true; } |
+            while read -r f; do sudo rm -f "$f"; log "REMOVED  ${f#mnt/v/}"; done
+
+          # 2. Copy boot-critical Poco files
+          copied=()
+          put() { # path relative to vendor
+            if ! sudo test -e "mnt/p/$1" && ! sudo test -L "mnt/p/$1"; then log "MISSING  $1"; return 0; fi
+            sudo mkdir -p "mnt/v/$(dirname "$1")"
+            sudo cp -a --remove-destination "mnt/p/$1" "mnt/v/$1"
+            copied+=("$1"); log "POCO     $1"
+          }
+          pfind() { (cd mnt/p && sudo find . \( -type f -o -type l \) | sed 's|^\./||' | grep -Ei "$1") || true; }
+
+          # fstab, hardware init and device nodes (Poco boots as ro.hardware=qcom)
+          # keymaster, gatekeeper and qseecomd (TrustZone)
+          # firmware and kernel modules
+          for f in $(pfind '^(etc/fstab\.qcom|ueventd\.rc|etc/ueventd\.rc|etc/init/hw/init\.(qcom|target|msm)[^/]*\.rc|bin/init\.(qcom|class)[^/]*\.sh)$') \
+                   $(pfind '^(bin|etc/init|lib|lib64)/.*(keymaster|keymint|gatekeeper|qseecom|keystore|QSEEComAPI)') \
+                   $(pfind '^(firmware|lib/modules)/'); do
+            put "$f"
+          done
+          set -f
+          for f in ${EXTRA:-}; do
+            f="${f#/}"; f="${f#vendor/}"
+            if [[ "$f" == *..* ]]; then log "BLOCKED  $f"; else put "$f"; fi
+          done
+          set +f
+
+          # 3. Pull in libraries those binaries need and the ported vendor lacks
+          i=0
+          while [ $i -lt ${#copied[@]} ]; do
+            f=${copied[$i]}; i=$((i+1))
+            sudo readelf -h "mnt/v/$f" >/dev/null 2>&1 || continue
+            dir=lib
+            if sudo readelf -h "mnt/v/$f" | grep -q ELF64; then dir=lib64; fi
+            for lib in $(sudo readelf -d "mnt/v/$f" | awk -F'[][]' '/NEEDED/{print $2}'); do
+              if sudo test -e "mnt/v/$dir/$lib" || sudo test -e "mnt/v/$dir/hw/$lib"; then continue; fi
+              for s in "$dir/$lib" "$dir/hw/$lib"; do
+                if sudo test -e "mnt/p/$s"; then put "$s"; break; fi
+              done
+            done
+          done
+
+          # 4. VINTF manifests: drop removed HALs, then add Poco's keymaster/gatekeeper
+          cat > work/vintf.py <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          drop = ("boot", "weaver", "oemlock", "authsecret", "keymaster", "gatekeeper")
+          def files(root):
+              return glob.glob(root + "/etc/vintf/manifest.xml") + glob.glob(root + "/etc/vintf/manifest/*.xml")
+          def hit(hal, words):
+              parts = hal.findtext("name", "").split(".")
+              return any(w in parts for w in words) or "keymint" in parts
+          add = []
+          for f in files("mnt/p"):
+              add += [h for h in ET.parse(f).getroot().findall("hal") if hit(h, ("keymaster", "gatekeeper"))]
+          for f in files("mnt/v"):
+              tree = ET.parse(f); root = tree.getroot(); changed = False
+              for h in root.findall("hal"):
+                  if hit(h, drop): root.remove(h); changed = True
+              if f == "mnt/v/etc/vintf/manifest.xml":
+                  root.extend(add); changed = True
+              if changed: tree.write(f)
+          with open(os.environ["REPORT"], "a") as r:
+              r.write("VINTF    added %d Poco HAL entries\n" % len(add))
+          PY
+          sudo REPORT="$REPORT" python3 -I work/vintf.py
+
+          cleanup
+          e2fsck -fy work/v.img || [ $? -le 1 ]
+          resize2fs work/v.img "$blocks" || { echo "::error::Vendor is too big for Poco F1; remove files first"; exit 1; }
+          truncate -s "$size" work/v.img
+          e2fsck -fn work/v.img
+          cp work/v.img out/vendor.img
+          (cd out && sha256sum vendor.img > vendor.img.sha256)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: poco-f1-vendor
+          path: out/
